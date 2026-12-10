@@ -91,8 +91,12 @@ that, put the section into `.memlab.toml` at the repository root (see `projects/
 
 The two embedding models and the re-ranker (about 2.6 GB of VRAM together) are loaded once per
 machine, in a small background process on 127.0.0.1 that every session shares and that exits
-after 30 idle minutes. Without a GPU there is no re-ranking; `MEMLAB_RERANK=0` turns it off. Caches and the call
+after 15 idle minutes (`MEMLAB_EMBED_IDLE`, seconds). Without a GPU there is no re-ranking; `MEMLAB_RERANK=0` turns it off. Caches and the call
 journal (`logs/calls.jsonl`) live in `~/.memlab` (set `MEMLAB_HOME` to move them).
+
+Nothing is indexed at session start. The first `search_decisions` reads the decision records only
+(seconds, under 100 MB of RAM). The first code tool builds the code index: about a minute and
+0.5 GB for 60–80k chunks, released after 15 idle minutes (`MEMLAB_INDEX_IDLE`, seconds).
 
 Keep it fresh after every commit (runs in the background, never blocks a commit):
 

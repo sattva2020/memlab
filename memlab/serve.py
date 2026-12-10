@@ -8,13 +8,15 @@
 
 Two tools instead of one shared ranking: every fixed or automatic split of one budget
 between code and decisions lost in the experiments (H3, H4, H7); the agent knows which kind
-of context it needs. The index is built from the working tree in a background thread at
-start-up, so `initialize` and `tools/list` answer immediately.
+of context it needs. Nothing is built at start-up: 4 of 5 servers never got a query (2026-12-10).
+The first search_decisions reads the decision records only; the first code tool builds the code
+index, which is dropped again after CODE_IDLE seconds without use.
 """
 from __future__ import annotations
 
 import datetime
 import fnmatch
+import gc
 import hashlib
 import json
 import os
@@ -24,6 +26,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -33,6 +36,7 @@ E5 = "intfloat/multilingual-e5-small"
 QWEN = "Qwen/Qwen3-Embedding-0.6B"
 RERANKER = "BAAI/bge-reranker-v2-m3"
 RERANK_TOP = 50
+CODE_IDLE = int(os.environ.get("MEMLAB_INDEX_IDLE", "900"))
 QWEN_INSTRUCT = ("Instruct: Given a question about a software project, retrieve the notes, "
                  "decision records and postmortems that answer it\nQuery: ")
 
@@ -96,7 +100,7 @@ INSTRUCTIONS = (
     "postmortems on the topic, and search_code to find the files and symbols (path:line); open sources "
     "point-wise from there. explain NAME shows a symbol's or file's neighbours; find_path A B links two.\n"
     "- Before stating a code fact from a result, read the source: the index is built from the working tree "
-    "when the server starts, so files changed later in the session are not in it (results from such files "
+    "on the first call that needs it, so files changed later in the session are not in it (results from such files "
     "are marked ⟨stale⟩ or ⟨deleted⟩).\n"
     "- When a decision, conclusion or postmortem about the project emerges, record it with add_note "
     "(one line summary + body with context and file paths) and commit the new docs/notes file with the change; "
@@ -175,180 +179,206 @@ def note_root(root: Path, target: str | None) -> Path:
     return t
 
 
-def is_git(root: Path) -> bool:
-    r = subprocess.run(["git", "-C", str(root), "rev-parse", "--is-inside-work-tree"], capture_output=True,
-                       text=True, stdin=subprocess.DEVNULL)
-    return r.returncode == 0 and r.stdout.strip() == "true"
-
-
 def log(msg: str) -> None:
     print(f"[memlab] {msg}", file=sys.stderr, flush=True)
 
 
+def _warm(*calls) -> None:
+    """Start the shared embedder and load the models while the index is being built."""
+    def run():
+        for call in calls:
+            try:
+                call()
+            except Exception:
+                return           # the tool call itself reports the error
+    threading.Thread(target=run, daemon=True).start()
+
+
 class Index:
+    """Two parts, each built by the first call that needs it: `dec` (decision records: seconds, tens
+    of MB) and `code` (every chunk, BM25, e5, graph: about a minute, hundreds of MB)."""
+
     def __init__(self, root: Path, cfg: dict):
         self.root, self.cfg = root, cfg
-        self.ready = threading.Event()
-        self.error: str | None = None
-        self.built = time.time()     # files read after this; a newer mtime means the chunk may be out of date
+        self.dec: SimpleNamespace | None = None
+        self.code: SimpleNamespace | None = None
+        self.used = 0.0               # last use of the code part
+        self.lock = threading.RLock()  # a tool call against the idle release
         self.fresh: set[str] = set()  # notes added through add_note: newer than the build, yet indexed
         self.superseded: dict[str, str] = {}
-        self._started, self._lock = False, threading.Lock()
-        if is_git(root):
-            self._start()
-        else:                        # app folders, scratch dirs (a user-scope server starts in every session):
-            journal("deferred", root=str(root))   # build only when a tool is called
-            log("not a git repository: the index is built on the first call")
+        self.globs = cfg.get("channels", {}).get("decisions", []) + [f"{NOTES_DIR}/*"]
+        self.cache = config.home() / cfg.get("cache", ".cache")   # never inside the served project
+        self.reranker = None if os.environ.get("MEMLAB_RERANK") == "0" else embedder.Client(RERANKER)
 
-    def _start(self) -> None:
-        with self._lock:
-            if not self._started:
-                self._started = True
-                threading.Thread(target=self._build, daemon=True).start()
-
-    def _build(self) -> None:
+    def _build(self, part: str, make) -> SimpleNamespace:
+        """Run one build; a failure reaches the caller and the next call tries again."""
+        t = time.time()              # files read after this; a newer mtime means the chunk may be out of date
+        journal("build", root=str(self.root), part=part)
+        gc.disable()                 # millions of live objects, no garbage: full collections only cost time
         try:
-            t = self.built = time.time()
-            c = self.cfg.get("corpus", {})
-            self.chunks = corpus.build(self.root, c.get("include", []), c.get("exclude", []),
-                                       c.get("max_bytes", 400_000), c.get("keep_always", []))
-            globs = self.cfg.get("channels", {}).get("decisions", []) + [f"{NOTES_DIR}/*"]
-            self.is_dec = np.array([any(fnmatch.fnmatch(x.path, g) for g in globs) for x in self.chunks])
-            self.is_code = np.array([Path(x.path).suffix.lower() in corpus.CODE_EXT for x in self.chunks])
-            self.bm25 = retrieve.BM25([retrieve.tokenize(f"{x.path} {x.symbol} {x.text}") for x in self.chunks])
-            cache = config.home() / self.cfg.get("cache", ".cache")  # never inside the served project
-            self.dense = retrieve.Dense(self.chunks, E5, cache, query_prefix="query: ", doc_prefix="passage: ",
-                                        encoder=embedder.Client(E5))
-            gc = self.cfg.get("graph", {})
-            self.graph = graph.Graph(self.chunks, gc.get("dart_package", ""), gc.get("dart_root", ""),
-                                     aliases=gc.get("aliases", {}))
-            self.dec_ids = np.flatnonzero(self.is_dec)
-            dec_chunks = [self.chunks[i] for i in self.dec_ids]
-            self.superseded = supersessions(self.root, dict.fromkeys(c.path for c in dec_chunks))
-            self.files = explore.file_graph(self.chunks, self.graph, globs)
-            self.dec_dense = retrieve.Dense(dec_chunks, QWEN, cache, query_prefix=QWEN_INSTRUCT, max_len=512,
-                                            encoder=embedder.Client(QWEN, max_len=512))
-            log(f"index ready: {len(self.chunks)} chunks, {len(self.dec_ids)} decision chunks, "
-                f"re-embedded {self.dense.reembedded}+{self.dec_dense.reembedded}, {time.time() - t:.0f}s")
-            self.dense.scores("warm up")        # start the shared embedder and load both models now,
-            self.dec_dense.scores("warm up")    # not inside the first tool call (was 41 s after an idle exit)
-            self.reranker = None if os.environ.get("MEMLAB_RERANK") == "0" else embedder.Client(RERANKER)
-            if self.reranker and self.reranker.rerank("warm up", ["warm up"]) is None:
-                self.reranker = None            # no GPU: keep the plain ranking
-            journal("ready", root=str(self.root), chunks=len(self.chunks), seconds=round(time.time() - t, 1),
-                    reembedded=self.dense.reembedded + self.dec_dense.reembedded)
-        except Exception as e:  # surfaced to the caller instead of a silent dead server
-            self.error = f"{type(e).__name__}: {e}"
-            log(f"index build failed: {self.error}")
-            journal("build_failed", root=str(self.root), error=self.error)
+            p = make()
+        except Exception as e:
+            log(f"{part} index build failed: {type(e).__name__}: {e}")
+            journal("build_failed", root=str(self.root), part=part, error=f"{type(e).__name__}: {e}")
+            raise RuntimeError(f"memlab index failed to build: {type(e).__name__}: {e}") from e
         finally:
-            self.ready.set()
+            gc.enable()
+        p.built = t
+        log(f"{part} index ready: {len(p.chunks)} chunks, re-embedded {p.dense.reembedded}, {time.time() - t:.0f}s")
+        journal("ready", root=str(self.root), part=part, chunks=len(p.chunks), seconds=round(time.time() - t, 1),
+                reembedded=p.dense.reembedded)
+        return p
 
-    def wait(self) -> None:
-        self._start()
-        self.ready.wait()
-        if self.error:
-            raise RuntimeError(f"memlab index failed to build: {self.error}")
+    def _chunks(self, only: list[str] | None = None) -> list[corpus.Chunk]:
+        c = self.cfg.get("corpus", {})
+        return corpus.build(self.root, c.get("include", []), c.get("exclude", []),
+                            c.get("max_bytes", 400_000), c.get("keep_always", []), only)
+
+    def decisions(self) -> SimpleNamespace:
+        if self.dec is None:
+            self.dec = self._build("decisions", self._make_decisions)
+        return self.dec
+
+    def _make_decisions(self) -> SimpleNamespace:
+        enc = embedder.Client(QWEN, max_len=512)
+        _warm(lambda: enc.encode(["warm up"]))
+        chunks = self._chunks(self.globs)
+        self.superseded = supersessions(self.root, dict.fromkeys(c.path for c in chunks))
+        return SimpleNamespace(chunks=chunks, dense=retrieve.Dense(
+            chunks, QWEN, self.cache, query_prefix=QWEN_INSTRUCT, max_len=512, encoder=enc))
+
+    def code_index(self) -> SimpleNamespace:
+        self.used = time.time()
+        if self.code is None:
+            self.code = self._build("code", self._make_code)
+            self.used = time.time()
+            threading.Thread(target=self._release_when_idle, daemon=True).start()
+        return self.code
+
+    def _make_code(self) -> SimpleNamespace:
+        enc = embedder.Client(E5)
+        _warm(lambda: enc.encode(["warm up"]), lambda: self.reranker and self.reranker.rerank("warm up", ["warm up"]))
+        chunks = self._chunks()
+        bm25 = retrieve.BM25(retrieve.token_counts(f"{x.path} {x.symbol} {x.text}") for x in chunks)
+        retrieve._word_tokens.cache_clear()
+        dense = retrieve.Dense(chunks, E5, self.cache, query_prefix="query: ", doc_prefix="passage: ", encoder=enc)
+        g = self.cfg.get("graph", {})
+        return SimpleNamespace(
+            chunks=chunks, bm25=bm25, dense=dense, files=None,
+            is_code=np.array([Path(x.path).suffix.lower() in corpus.CODE_EXT for x in chunks]),
+            graph=graph.Graph(chunks, g.get("dart_package", ""), g.get("dart_root", ""), aliases=g.get("aliases", {})))
+
+    def _release_when_idle(self) -> None:
+        while True:
+            time.sleep(max(1.0, self.used + CODE_IDLE - time.time()))
+            with self.lock:
+                if time.time() - self.used >= CODE_IDLE:
+                    self.code = None
+                    gc.collect()
+                    journal("released", root=str(self.root))
+                    return
+
+    def _with_files(self) -> SimpleNamespace:
+        c = self.code_index()
+        if c.files is None:
+            c.files = explore.file_graph(c.chunks, c.graph, self.globs)
+        return c
+
+    def warm(self) -> None:
+        self.decisions()
+        self.code_index()
 
     # ------------------------------------------------------------------ tools
     def search_code(self, query: str, budget: int) -> str:
-        self.wait()
-        if not self.chunks:
+        c = self.code_index()
+        if not c.chunks:
             return f"search_code: 0 chunks — nothing is indexed under {self.root}"
         qt = retrieve.query_tokens(query, True)
-        bs = self.bm25.scores(qt)
-        rb, rd = retrieve.rank(bs), retrieve.rank(self.dense.scores(query))
+        bs = c.bm25.scores(qt)
+        rb, rd = retrieve.rank(bs), retrieve.rank(c.dense.scores(query))
         seed = retrieve.rrf_scores(rb, rd)
         rh = retrieve.rank(seed)
-        seeds = self._gfy_seeds(qt, bs, rd, rh)
-        ranking = self.graph.ppr(seed, {"refs"}, transit_block=True, seed_ids=seeds)
-        ranking = ranking[self.is_code[ranking]]                      # code only (H8); prose has its own tool
+        seeds = self._gfy_seeds(c, qt, bs, rd, rh)
+        ranking = c.graph.ppr(seed, {"refs"}, transit_block=True, seed_ids=seeds)
+        ranking = ranking[c.is_code[ranking]]                         # code only (H8); prose has its own tool
         if self.reranker:
             head = ranking[:RERANK_TOP]
-            s = self.reranker.rerank(query, [self._pair_text(i) for i in head])
-            if s is not None:
+            s = self.reranker.rerank(query, [f"{x.path} {x.symbol}\n{x.text}" for x in (c.chunks[i] for i in head)])
+            if s is None:
+                self.reranker = None                                  # no GPU: keep the plain ranking
+            else:
                 ranking = np.concatenate([head[np.argsort(-s, kind="stable")], ranking[RERANK_TOP:]])
-        picked = evaluate.select(ranking, self.chunks, budget)
-        return self._render(picked, f"search_code: {len(picked)} chunks, ~{budget} tokens budget")
-
-    def _pair_text(self, i: int) -> str:
-        c = self.chunks[i]
-        return f"{c.path} {c.symbol}" + chr(10) + c.text
+        picked = evaluate.select(ranking, c.chunks, budget)
+        return self._render(picked, f"search_code: {len(picked)} chunks, ~{budget} tokens budget", c.built)
 
     def search_decisions(self, query: str, k: int) -> str:
-        self.wait()
-        order = retrieve.rank(self.dec_dense.scores(query))                # dense only (H13)
+        d = self.decisions()
+        order = retrieve.rank(d.dense.scores(query))                  # dense only (H13)
         out, seen = [], set()
         for j in order:                                               # one best chunk per document
-            c = self.chunks[self.dec_ids[j]]
+            c = d.chunks[j]
             if c.path not in seen:
                 seen.add(c.path)
                 out.append(c)
                 if len(out) == k:
                     break
         out.sort(key=lambda c: c.path in self.superseded)              # stable: superseded go last
-        return self._render(out, f"search_decisions: {len(out)} documents", max_chars=1600)
+        return self._render(out, f"search_decisions: {len(out)} documents", d.built, max_chars=1600)
 
     def add_note(self, summary: str, body: str, kind: str, tags: list[str], target: str | None = None,
                  supersedes: list[str] | None = None) -> str:
-        """Write the note and make it searchable at once (decision channel only; the rest of
-        the index picks it up at the next start)."""
-        self.wait()
+        """Write the note and make it searchable at once (decision channel only; the code
+        index picks it up at its next build)."""
+        d = self.decisions()
         dest = note_root(self.root, target)
         rel = write_note(dest, summary, body, kind, tags, supersedes=supersedes)
         self.fresh.add(rel)
         self.superseded.update(supersessions(dest, [rel]))
         new = corpus.chunk_file(rel, (dest / rel).read_text(encoding="utf-8"))
-        n = len(self.chunks)
-        self.chunks = self.chunks + new
-        self.is_dec = np.concatenate([self.is_dec, np.ones(len(new), bool)])
-        self.is_code = np.concatenate([self.is_code, np.zeros(len(new), bool)])
-        self.dec_ids = np.concatenate([self.dec_ids, np.arange(n, n + len(new))])
-        vecs = self.dec_dense.model.encode([f"{c.path} {c.symbol}\n{c.text}" for c in new],
-                                           normalize_embeddings=True)
-        old = self.dec_dense.emb
-        self.dec_dense.emb = np.vstack([old, vecs.astype(np.float32)]) if len(old) else vecs.astype(np.float32)
+        vecs = d.dense.model.encode([f"{c.path} {c.symbol}\n{c.text}" for c in new], normalize_embeddings=True)
+        d.chunks = d.chunks + new
+        d.dense.emb = np.vstack([d.dense.emb, vecs]) if len(d.dense.emb) else vecs
         return f"saved {dest / rel} (searchable now; commit it with your change)"
 
     def explain(self, name: str) -> str:
-        self.wait()
+        c = self._with_files()
         heads = lambda q: chr(10).join(l for l in self.search_decisions(q, 3).splitlines() if l.startswith("### "))
-        return explore.explain(self.files, self.graph, self.chunks, name, decisions=heads)
+        return explore.explain(c.files, c.graph, c.chunks, name, decisions=heads)
 
     def find_path(self, a: str, b: str) -> str:
-        self.wait()
-        return explore.path(self.files, self.graph, self.chunks, a, b)
+        c = self._with_files()
+        return explore.path(c.files, c.graph, c.chunks, a, b)
 
-    def _gfy_seeds(self, qt, bs, rd, rh) -> list[int]:
+    def _gfy_seeds(self, c, qt, bs, rd, rh) -> list[int]:
         mx, dense5 = bs.max(), set(rd[:5].tolist())
         out, labels = [], set()
         for i in rh[:50]:
             i = int(i)
             if not (bs[i] >= 0.2 * mx or i in dense5):
                 continue
-            lab = self.chunks[i].symbol.split("~")[0]
+            lab = c.chunks[i].symbol.split("~")[0]
             if lab and lab in labels:
                 continue
             labels.add(lab); out.append(i)
         for tok in dict.fromkeys(qt):
-            s = self.bm25.scores([tok])
+            s = c.bm25.scores([tok])
             if s.max() > 0 and int(s.argmax()) not in out:
                 out.append(int(s.argmax()))
         return out
 
-    def _mark(self, path: str) -> str:
+    def _mark(self, path: str, built: float) -> str:
         """⟨deleted⟩ / ⟨stale⟩ when the file changed after the index read it: read it before relying on the chunk."""
         try:
-            changed = (self.root / path).stat().st_mtime > self.built and path not in self.fresh
+            changed = (self.root / path).stat().st_mtime > built and path not in self.fresh
         except OSError:
             return "  ⟨deleted⟩"
         mark = f"  ⟨superseded by {self.superseded[path]}⟩" if path in self.superseded else ""
         return mark + ("  ⟨stale: file changed after indexing⟩" if changed else "")
 
-    def _render(self, chunks: list[corpus.Chunk], header: str, max_chars: int | None = None) -> str:
+    def _render(self, chunks: list[corpus.Chunk], header: str, built: float, max_chars: int | None = None) -> str:
         parts = [header]
         for c in chunks:
-            title = f"{c.path}:{c.line}" + (f"  {c.symbol}" if c.symbol else "") + self._mark(c.path)
+            title = f"{c.path}:{c.line}" + (f"  {c.symbol}" if c.symbol else "") + self._mark(c.path, built)
             body = c.text if max_chars is None else c.text[:max_chars]
             parts.append(f"### {title}\n{body.rstrip()}")
         return "\n\n".join(parts)
@@ -369,7 +399,7 @@ def serve(config_path: Path | None, root: Path) -> None:
 
     def pick(a: dict, build: bool = True) -> Index:
         """The index for the call's `root`: the server's, or a worktree's (validated by note_root,
-        built in the background on first use; the shared vector store keeps unchanged chunks)."""
+        built on first use; the shared vector store keeps unchanged chunks)."""
         dest = note_root(index.root, a.get("root"))
         if dest == index.root:
             return index
@@ -413,19 +443,20 @@ def serve(config_path: Path | None, root: Path) -> None:
                 name, a = params.get("name"), params.get("arguments") or {}
                 t0, ix = time.time(), index
                 ix = pick(a, build=name != "add_note")   # a note alone does not justify building an index
-                if name == "search_code":
-                    text = ix.search_code(a["query"], min(int(a.get("budget_tokens", 6000)), 20000))
-                elif name == "search_decisions":
-                    text = ix.search_decisions(a["query"], min(int(a.get("k", 5)), 15))
-                elif name == "add_note":
-                    text = ix.add_note(a["summary"], a.get("body", ""), a.get("type", "decision"),
-                                       a.get("tags") or [], a.get("root"), a.get("supersedes") or None)
-                elif name == "explain":
-                    text = ix.explain(a["name"])
-                elif name == "find_path":
-                    text = ix.find_path(a["a"], a["b"])
-                else:
-                    raise ValueError(f"unknown tool {name}")
+                with ix.lock:
+                    if name == "search_code":
+                        text = ix.search_code(a["query"], min(int(a.get("budget_tokens", 6000)), 20000))
+                    elif name == "search_decisions":
+                        text = ix.search_decisions(a["query"], min(int(a.get("k", 5)), 15))
+                    elif name == "add_note":
+                        text = ix.add_note(a["summary"], a.get("body", ""), a.get("type", "decision"),
+                                           a.get("tags") or [], a.get("root"), a.get("supersedes") or None)
+                    elif name == "explain":
+                        text = ix.explain(a["name"])
+                    elif name == "find_path":
+                        text = ix.find_path(a["a"], a["b"])
+                    else:
+                        raise ValueError(f"unknown tool {name}")
                 result = {"content": [{"type": "text", "text": text}], "isError": False}
                 journal_call(name, a, t0, text, root=ix.root)
             elif method == "ping":

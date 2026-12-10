@@ -48,20 +48,21 @@ def summary(evs, root):
         return f"{root}\n  no server start logged"
     s = starts[-1]
     sess = [e for e in mine if e.get("pid") == s["pid"] and e["ts"] >= s["ts"]]
-    ready = next((e for e in sess if e["event"] == "ready"), None)
-    failed = next((e for e in sess if e["event"] == "build_failed"), None)
+    built = [e for e in sess if e["event"] in ("build", "ready", "build_failed")]
+    last = built[-1] if built else None
     calls = [e for e in sess if e["event"] == "call"]
     errors = [e for e in calls if e.get("error")]
-    if ready:
-        state = f"ready: {ready['chunks']} chunks in {ready['seconds']}s"
-    elif failed:
-        state = f"BUILD FAILED: {failed['error'][:300]}"
-    elif any(e["event"] == "exit" for e in sess):
-        state = "session closed before the index was ready"
-    elif any(e["event"] == "deferred" for e in sess):
-        state = "idle: not a git repository, the index builds on the first call"
+    if last is None:
+        state = "idle: the index builds on the first call"
+    elif last["event"] == "build_failed":
+        state = f"BUILD FAILED: {last['error'][:300]}"
+    elif last["event"] == "ready":
+        state = "ready: " + ", ".join(f"{e.get('part', 'index')} {e['chunks']} chunks in {e['seconds']}s"
+                                      for e in built if e["event"] == "ready")
     else:
-        state = "started, no ready yet (building or hung)"
+        state = f"building the {last['part']} index since {last['ts']} (or hung)"
+    if any(e["event"] == "exit" for e in sess):
+        state += "; session closed"
     lines = [root, f"  last start {s['ts']} pid {s['pid']} - {state}",
              f"  calls this session: {len(calls)}, errors: {len(errors)}"]
     lines += [f"    {e['ts']} {e['tool']}: {str(e['error'])[:200]}" for e in errors[-3:]]

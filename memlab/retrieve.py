@@ -11,8 +11,11 @@ import re
 import threading
 import time
 import zipfile
+from array import array
 from collections import Counter
+from functools import lru_cache
 from pathlib import Path
+from typing import Iterable
 
 import numpy as np
 
@@ -59,37 +62,60 @@ def tokenize(text: str, stem: bool = False) -> list[str]:
     """Words, with camelCase/snake_case identifiers split into parts (parts + whole)."""
     out = []
     for w in WORD.findall(text):
-        parts = CAMEL.sub(" ", w).lower().split()
-        out += parts
-        if len(parts) > 1:
-            out.append(w.lower())
+        out += _word_tokens(w)
     return [_stem_ru(t) for t in out] if stem else out
 
 
+@lru_cache(maxsize=1 << 16)
+def _word_tokens(w: str) -> tuple[str, ...]:
+    parts = CAMEL.sub(" ", w).lower().split()
+    return (*parts, w.lower()) if len(parts) > 1 else tuple(parts)
+
+
+def token_counts(text: str) -> Counter:
+    """Counter(tokenize(text)), splitting each distinct word once (half the time of a BM25 build)."""
+    out = Counter()
+    for w, n in Counter(WORD.findall(text)).items():
+        for t in _word_tokens(w):
+            out[t] += n
+    return out
+
+
 class BM25:
-    def __init__(self, docs: list[list[str]], k1: float = 1.5, b: float = 0.75):
+    """Postings in flat numpy arrays. A Counter per chunk kept every token as its own Python object:
+    1.2 GB for 78k chunks (2026-12-10) against ~80 MB here."""
+
+    def __init__(self, docs: Iterable[list[str] | Counter], k1: float = 1.5, b: float = 0.75):
+        """docs: token lists or token_counts; a generator keeps one document in memory at a time."""
         self.k1, self.b = k1, b
-        self.tf = [Counter(d) for d in docs]
-        self.len = np.array([len(d) for d in docs], dtype=float)
-        self.avg = float(self.len.mean()) if len(docs) else 0.0
-        df = Counter(t for d in self.tf for t in d)
-        n = len(docs)
-        self.idf = {t: math.log(1 + (n - f + 0.5) / (f + 0.5)) for t, f in df.items()}
-        self.post: dict[str, list[int]] = {}
-        for i, d in enumerate(self.tf):
-            for t in d:
-                self.post.setdefault(t, []).append(i)
+        self.vocab: dict[str, int] = {}
+        terms, tfs, uniq, lens = array("i"), array("i"), array("i"), array("i")
+        for d in docs:
+            c = d if isinstance(d, Counter) else Counter(d)
+            terms.extend([self.vocab.setdefault(t, len(self.vocab)) for t in c])
+            tfs.extend(c.values())
+            uniq.append(len(c))
+            lens.append(c.total())
+        self.len = np.array(lens, dtype=float)
+        self.avg = float(self.len.mean()) if len(lens) else 0.0
+        terms = np.array(terms, dtype=np.int32)
+        order = np.argsort(terms, kind="stable")             # by term, documents ascending inside a term
+        self.docs = np.repeat(np.arange(len(lens), dtype=np.int32), np.array(uniq, dtype=np.int64))[order]
+        self.tf = np.array(tfs, dtype=np.int32)[order]
+        self.ptr = np.concatenate([[0], np.cumsum(np.bincount(terms, minlength=len(self.vocab)))])
 
     def scores(self, query: list[str]) -> np.ndarray:
-        s = np.zeros(len(self.tf))
+        n = len(self.len)
+        s = np.zeros(n)
         norm = self.k1 * (1 - self.b + self.b * self.len / (self.avg or 1))
-        for t in set(query):
-            idf = self.idf.get(t)
-            if idf is None:
+        for t in dict.fromkeys(query):
+            j = self.vocab.get(t)
+            if j is None:
                 continue
-            for i in self.post[t]:
-                f = self.tf[i][t]
-                s[i] += idf * f * (self.k1 + 1) / (f + norm[i])
+            lo, hi = self.ptr[j], self.ptr[j + 1]
+            i, f = self.docs[lo:hi], self.tf[lo:hi]
+            idf = math.log(1 + (n - (hi - lo) + 0.5) / ((hi - lo) + 0.5))
+            s[i] += idf * f * (self.k1 + 1) / (f + norm[i])
         return s
 
 
@@ -157,7 +183,7 @@ class Dense:
             return
         cache = cache_dir / f"emb-{fingerprint(chunks)}-{model.replace('/', '_')}{tag}.npy"
         try:                                     # a damaged cache file is rebuilt from the store below
-            self.emb = np.load(cache)
+            self.emb = np.load(cache, mmap_mode="r")   # pages shared by every server on this corpus
             if len(self.emb) == len(chunks):
                 return
         except (FileNotFoundError, ValueError, EOFError, OSError):
@@ -176,7 +202,18 @@ class Dense:
             save_store(store_path, new)
         self.emb = np.stack([store[k] for k in keys]).astype(np.float32)
         self.reembedded = len(todo)
-        np.save(cache, self.emb)
+        tmp = cache.with_name(f"{cache.stem}.{os.getpid()}.{threading.get_ident()}.tmp.npy")
+        np.save(tmp, self.emb)
+        try:                                     # atomic: no server maps a half-written file
+            os.replace(tmp, cache)
+        except PermissionError:                  # Windows: another server has mapped the same file already
+            tmp.unlink(missing_ok=True)
+        try:
+            emb = np.load(cache, mmap_mode="r")
+            if emb.shape == self.emb.shape:      # else a damaged file someone holds: keep our copy
+                self.emb = emb
+        except (ValueError, EOFError, OSError):
+            pass
 
     def scores(self, query: str) -> np.ndarray:
         if not len(self.emb):

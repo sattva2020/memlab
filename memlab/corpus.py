@@ -10,6 +10,7 @@ import fnmatch
 import hashlib
 import os
 import re
+import stat
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -130,25 +131,31 @@ def list_files(root: Path, include: list[str], exclude: list[str], max_bytes: in
     git = subprocess.run(["git", "-C", str(root), "ls-files", "--cached", "--others", "--exclude-standard"],
                          capture_output=True, text=True, encoding="utf-8")
     out = git.stdout.splitlines() if git.returncode == 0 else _walk(root)
-    keep = []
+    keep, known = [], CODE_EXT | MD_EXT | TEXT_EXT
     for p in out:
-        if Path(p).suffix.lower() not in CODE_EXT | MD_EXT | TEXT_EXT:
+        if os.path.splitext(p)[1].lower() not in known:
             continue
         forced = any(fnmatch.fnmatch(p, g) for g in keep_always)
         if not forced and include and not any(fnmatch.fnmatch(p, g) for g in include):
             continue
         if not forced and any(fnmatch.fnmatch(p, g) for g in exclude):
             continue
-        f = root / p
-        if f.is_file() and f.stat().st_size <= max_bytes:
+        try:
+            st = os.stat(os.path.join(root, p))
+        except OSError:             # in the index, deleted from the working tree
+            continue
+        if stat.S_ISREG(st.st_mode) and st.st_size <= max_bytes:
             keep.append(p)
     return keep
 
 
 def build(root: Path, include: list[str], exclude: list[str], max_bytes: int,
-          keep_always: list[str] = ()) -> list[Chunk]:
+          keep_always: list[str] = (), only: list[str] | None = None) -> list[Chunk]:
+    """`only`: globs of the files to read out of the corpus (the decision records), None = all."""
     chunks: list[Chunk] = []
     for p in list_files(root, include, exclude, max_bytes, keep_always):
+        if only is not None and not any(fnmatch.fnmatch(p, g) for g in only):
+            continue
         try:
             text = (root / p).read_text(encoding="utf-8")
         except (UnicodeDecodeError, OSError):    # OSError: deleted after listing (a warm during checkout)

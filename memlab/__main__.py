@@ -8,12 +8,18 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import json
+import os
 import re
 import sys
 import time
 import tomllib
 from collections import Counter
 from pathlib import Path
+
+# Before numpy loads OpenBLAS, which commits ~500 MB of per-thread buffers: the long-running processes
+# need one small matrix product per query. `eval` keeps the default threading.
+if sys.argv[1:2] and sys.argv[1] in ("serve", "embedder", "warm"):
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
 import numpy as np
 
@@ -384,7 +390,7 @@ def cmd_warm(args):
     """Build the server index once so the embedding stores hold every current chunk."""
     from . import config, serve
     root = Path(args.root).resolve()
-    serve.Index(root, config.load(root, args.config)).wait()
+    serve.Index(root, config.load(root, args.config)).warm()
 
 
 def main():

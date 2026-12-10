@@ -30,7 +30,7 @@ from . import config
 # default 49152+, and 1024-15000 on machines with Hyper-V / WSL), where WinNAT reserves blocks of
 # 100 ports that move on every reboot. 8765 fell into such a block (8668-8767) on 2026-10-10.
 PORT = int(os.environ.get("MEMLAB_EMBED_PORT", "18765"))
-IDLE = int(os.environ.get("MEMLAB_EMBED_IDLE", "1800"))
+IDLE = int(os.environ.get("MEMLAB_EMBED_IDLE", "900"))
 PROTO = 2                        # bump when requests change: clients replace an older running process
 SLICE = 256                      # texts per request: long index builds stay under any HTTP timeout
 
@@ -74,6 +74,12 @@ def _load_reranker(model: str):
     return CrossEncoder(model, max_length=512, device="cuda", model_kwargs={"torch_dtype": torch.float16})
 
 
+def _empty_cache() -> None:
+    torch = sys.modules.get("torch")     # absent in tests with a fake model
+    if torch and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 class _Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._reply({"ok": True, "proto": PROTO, "pid": os.getpid(), "models": [k[0] for k in _models]})
@@ -97,6 +103,8 @@ class _Handler(BaseHTTPRequestHandler):
                 _models[key] = _load(*key)
             v = _models[key].encode(req["texts"], batch_size=req.get("batch_size", 16),
                                     normalize_embeddings=True, show_progress_bar=False)
+            if len(req["texts"]) > 1:        # an index build: give back the batch buffers (up to 2 GB)
+                _empty_cache()
         v = np.asarray(v, dtype=np.float32)
         self.server.last = time.time()
         self._reply({"shape": v.shape, "data": base64.b64encode(v.tobytes()).decode()})
@@ -125,6 +133,9 @@ def _listening(port: int) -> bool:
 
 
 def run(port: int = PORT, idle: int = IDLE) -> None:
+    # Weights loaded in worker threads leave their CPU copies in those threads' heaps: 1.3 GB of working
+    # set and 1.4 GB of commit for our three models (2026-12-10). Load time is the same without threads.
+    os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", port), _Handler)
     except OSError as e:
